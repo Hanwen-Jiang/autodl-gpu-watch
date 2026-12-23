@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import autodl_5090_watch as w
+import autodl_gpu_watch as w
 
 
 class FakeClock:
@@ -81,6 +81,106 @@ class Tests(unittest.TestCase):
     def call(self, args):
         with mock.patch.object(w, "client", return_value=self.api):
             return w.main(args)
+
+    def test_default_is_standard_preview(self):
+        with mock.patch.object(w, "client", side_effect=AssertionError("network")):
+            self.assertEqual(w.main([]), 0)
+        value = json.loads(self.out.getvalue())
+        self.assertEqual(value["mode"], "standard")
+        self.assertTrue(value["dry_run"])
+        self.assertEqual(len(value["regions"]), 15)
+
+    def test_default_config_and_override(self):
+        profile = Path(__file__).parent / "examples" / "standard.example.json"
+        self.assertEqual(w.main(["--config", str(profile), "--regions", "nm-B"]), 0)
+        self.assertEqual(json.loads(self.out.getvalue())["regions"], ["nm-B1", "nm-B2"])
+
+    def test_examples_cannot_accidentally_order(self):
+        folder = Path(__file__).parent / "examples"
+        for argv in (["--config", str(folder / "standard.example.json"), "--execute"],
+                     ["create", "--image-uuid", "YOUR_IMAGE_ID", "--execute"],
+                     ["power-on", "--instance-uuid", "pro-example", "--execute"]):
+            self.assertEqual(self.call(argv), 1)
+        self.assertFalse(self.api.calls)
+
+    def test_default_execution_uses_standard_order(self):
+        with mock.patch.object(w, "client", return_value=self.api) as client:
+            self.assertEqual(w.main(self.args[1:]), 0)
+            client.assert_called_once_with(True, 20)
+        self.assertEqual(self.api.count("order"), 1)
+        self.assertEqual(self.api.count("create"), 0)
+
+    def test_default_check_and_list_use_standard(self):
+        with mock.patch.object(w, "client", return_value=self.api) as connect:
+            self.assertEqual(w.main(["--check"]), 0)
+            connect.assert_called_once_with(True, 20)
+            self.assertEqual(w.main(["list"]), 0)
+            self.assertEqual(connect.call_args.args[0], True)
+            self.assertNotIn("order", dict(self.api.calls))
+
+    def test_images_print_only_name_and_id(self):
+        api = mock.Mock(return_value=[
+            {"name": "CUDA 12.8", "uuid": "base-example", "private": "do-not-print"},
+            {"name": "CUDA 12.1", "uuid": "base-older"}])
+        with mock.patch.object(w, "client", return_value=api):
+            self.assertEqual(w.main(["images", "--filter", "12.8"]), 0)
+        self.assertEqual(json.loads(self.out.getvalue()), {
+            "images": [{"base_image": "base-example", "name": "CUDA 12.8"}]})
+
+    def test_wizard_validates_before_saving(self):
+        self.api.instances = [{"uuid": "not-for-display", "status": "running"}]
+        with mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch.object(w.webbrowser, "open") as browser, \
+                mock.patch.object(w.getpass, "getpass", return_value="authorization: Bearer fictitious") as ask, \
+                mock.patch("builtins.input", return_value="y"), \
+                mock.patch.object(w, "client", return_value=self.api) as connect:
+            self.assertEqual(w.main(["login"]), 0)
+            browser.assert_called_once_with("https://www.autodl.com/")
+            ask.assert_called_once()
+            connect.assert_called_once_with(True, 20, token="Bearer fictitious")
+        self.assertEqual([op for op, _ in self.api.calls], ["instances"])
+        self.assertEqual(w.resolve_token(True), "Bearer fictitious")
+        self.assertNotIn("fictitious", self.out.getvalue())
+        self.assertNotIn("not-for-display", self.out.getvalue())
+        if os.name == "posix":
+            self.assertEqual(w.auth_file().stat().st_mode & 0o777, 0o600)
+
+    def test_default_no_save_and_no_browser(self):
+        with mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch.object(w.webbrowser, "open") as browser, \
+                mock.patch.object(w.getpass, "getpass", return_value="fictitious"), \
+                mock.patch("builtins.input", return_value=""):
+            self.assertEqual(self.call(["login", "--no-browser"]), 0)
+            browser.assert_not_called()
+        self.assertFalse(w.auth_file().exists())
+
+    def test_bad_login_preserves_existing_file(self):
+        w.save_auth("existing")
+        with mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch.object(w.getpass, "getpass", return_value="fictitious"), \
+                mock.patch("builtins.input", side_effect=AssertionError("must not save")), \
+                mock.patch.object(w, "client", return_value=mock.Mock(return_value={})):
+            self.assertEqual(w.main(["login", "--no-browser"]), 1)
+        self.assertEqual(w.auth_file().read_text().strip(), "existing")
+
+    def test_prompt_is_ephemeral_and_not_called_in_preview(self):
+        with mock.patch("sys.stdin.isatty", return_value=True), \
+                mock.patch.object(w.getpass, "getpass", return_value="fictitious") as ask:
+            self.assertEqual(self.call(["--prompt"]), 0)
+            ask.assert_not_called()
+            self.assertEqual(self.call(["--check", "--prompt"]), 0)
+            ask.assert_called_once()
+        self.assertFalse(w.auth_file().exists())
+        self.assertNotIn("fictitious", self.out.getvalue())
+
+    def test_reject_noninteractive_or_wrong_input(self):
+        with mock.patch("sys.stdin.isatty", return_value=False):
+            self.assertEqual(self.call(["login"]), 1)
+        with mock.patch("sys.stdin.isatty", return_value=True):
+            for wrong in ("", "Cookie: session=example", "curl -H example", "x\ny", '{"foo":"bar"}'):
+                with mock.patch.object(w.getpass, "getpass", return_value=wrong):
+                    self.assertEqual(self.call(["login", "--no-browser"]), 1)
+        self.assertFalse(self.api.calls)
 
     def test_regions(self):
         self.assertEqual(w.resolve_regions(["bj-B,bj-B1", "west-C"]), ["bj-B1", "bj-B2", "bj-B3", "west-C"])
@@ -204,8 +304,8 @@ class Tests(unittest.TestCase):
 
     def test_power_on_without_response_id(self):
         self.api.order_result = None
-        self.assertEqual(self.call(["power-on", "--instance-uuid", "pro-example", "--execute"]), 0)
-        self.assertEqual(dict(self.api.calls)["power-on"], {"instance_uuid": "pro-example", "payload": "gpu"})
+        self.assertEqual(self.call(["power-on", "--instance-uuid", "pro-test-id", "--execute"]), 0)
+        self.assertEqual(dict(self.api.calls)["power-on"], {"instance_uuid": "pro-test-id", "payload": "gpu"})
 
     def test_unconfirmed_create_is_not_retried(self):
         self.api.order_result = {}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import http.client
 import json
 import math
@@ -12,7 +13,10 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import warnings
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -28,7 +32,9 @@ REGION_CLUSTERS = {
 }
 PRO_DC = {"beijing": "beijingDC2", "west": "westDC3"}
 PUBLIC_IMAGE = "base-image-l2t43iu6uk"
+STANDARD_QUERY = dict(status=[], charge_type=[], sub_name="", unbind_sub_user=False)
 STANDARD = {
+    "images": "/api/v1/image/all",
     "instances": "/api/v1/instance",
     "machines": "/api/v1/user/machine/list",
     "quote": "/api/v1/order/price/preview",
@@ -116,15 +122,119 @@ def build_create_body(a):
     return body
 
 
+def auth_file():
+    return Path.home() / ".config" / "autodl-gpu-watch" / "web_auth"
+
+
+def prompt_auth():
+    """Read one value from an interactive terminal, never from a browser or clipboard."""
+    require(sys.stdin.isatty(), "请在交互式终端运行。")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("粘贴你自己的 Authorization 值，输入不显示，按回车确认：")
+    except (getpass.GetPassWarning, EOFError):
+        raise Stop("无法隐藏输入，请在系统终端运行。") from None
+    value = re.sub(r"^authorization\s*:\s*", "", value.strip(), flags=re.I)
+    require(value.isascii() and value.isprintable() and len(value) <= 8192 and
+            re.fullmatch(r"(?:[Bb]earer +)?[^\s:;{}\"']+", value),
+            "只需一行 Authorization 值，请勿粘贴 Cookie、请求体或整条命令。")
+    return value
+
+
+def save_auth(token):
+    path = auth_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not path.parent.is_symlink() and not path.is_symlink(), "不向链接路径写入凭据。")
+    if os.name == "posix":
+        folder = path.parent.stat()
+        require(folder.st_uid == os.getuid() and not folder.st_mode & 0o077,
+                "配置目录权限过宽，请运行 chmod 700 ~/.config/autodl-gpu-watch")
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=path.parent,
+                                         delete=False) as f:
+            temp = Path(f.name)
+            f.write(token + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def login(a):
+    require(sys.stdin.isatty(), "请在本机交互式终端运行 login。")
+    print("普通实例配置向导 · 只查询实例，不会创建或启动实例。")
+    print("1. 在自己的浏览器登录 https://www.autodl.com/ ，打开控制台的实例列表。")
+    print("2. 打开开发者工具（Windows/Linux 按 F12，Mac 按 ⌘⌥I）。")
+    print("3. 选择网络 Network → Fetch/XHR，刷新页面，点击 www.autodl.com 的实例列表请求。")
+    print("4. 在标头 Headers → 请求标头 Request Headers 中复制 Authorization 的值。")
+    print("   如果以 Bearer 开头，请保留前缀。不要复制 Cookie、cURL 或整份请求，不要发给其他人。")
+    if not a.no_browser:
+        try:
+            webbrowser.open("https://www.autodl.com/")
+        except (OSError, webbrowser.Error):
+            print("请手动打开上面的网址。")
+    token = prompt_auth()
+    post = client(True, a.timeout, token=token)
+    # Ask for a single page only. Do not display or persist any instance details.
+    page = post("instances", dict(STANDARD_QUERY, page_index=1, page_size=10))
+    require(isinstance(page, dict) and page.get("page_index") == 1 and
+            isinstance(page.get("list"), list) and
+            integer(page.get("result_total")) >= len(page["list"]),
+            "未能确认凭据有效，未写入配置。")
+    print("只读验证通过。请清除剪贴板中的凭据。")
+    if os.getenv("AUTODL_WEB_AUTH", "").strip():
+        print("注意：已设置 AUTODL_WEB_AUTH，后续命令将优先使用环境变量。")
+    print("选择保存会将明文凭据写入 ~/.config/autodl-gpu-watch/web_auth 并替换该文件。")
+    print("仅建议在本人独占且受保护的电脑上保存。")
+    try:
+        answer = input("保存到本机？[y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() in {"y", "yes"}:
+        save_auth(token)
+        print("已保存。下一步：python3 autodl_gpu_watch.py --check")
+    else:
+        print("未写入文件。可在单次查询时使用 python3 autodl_gpu_watch.py --check --prompt")
+    return 0
+
+
+def standard_list(post):
+    fields = ("uuid", "name", "status", "region_sign", "snapshot_gpu_alias_name", "req_gpu_amount")
+    return {"instances": [{k: row[k] for k in fields if type(row.get(k)) in (str, int)}
+                          for row in pages(post, "instances", STANDARD_QUERY)]}
+
+
+def base_images(post, keyword):
+    rows = post("images", {"cpu_arch": ["x86"], "chip_corp": ["nvidia"]})
+    if isinstance(rows, dict):
+        rows = rows.get("list")
+    require(isinstance(rows, list), "无法解析基础镜像列表，请核对控制台接口。")
+    out = []
+    for row in rows:
+        require(isinstance(row, dict))
+        uid = row.get("base_image_uuid") or row.get("image_uuid") or row.get("uuid")
+        name = row.get("name") or row.get("image_name")
+        if uid and isinstance(name, str) and keyword.casefold() in name.casefold():
+            out.append({"base_image": identifier(uid), "name": name})
+    return {"images": out}
+
+
 def resolve_token(standard):
     env, file = (("AUTODL_WEB_AUTH", "web_auth") if standard else
                  ("AUTODL_DEV_TOKEN", "dev_token"))
     token = os.getenv(env, "").strip()
     if not token:
         path = Path.home() / ".config" / "autodl" / file
-        require(path.is_file() and not path.is_symlink(), f"请配置 {env} 或 ~/.config/autodl/{file}")
+        if standard and (auth_file().exists() or auth_file().is_symlink()):
+            path = auth_file()
+        hint = "请运行 python3 autodl_gpu_watch.py login 或设置 AUTODL_WEB_AUTH" if standard else f"请配置 {env} 或 ~/.config/autodl/{file}"
+        require(path.is_file() and not path.is_symlink(), hint)
         if os.name == "posix":
-            require(not stat.S_IMODE(path.stat().st_mode) & 0o077, f"请先执行 chmod 600 ~/.config/autodl/{file}")
+            require(not stat.S_IMODE(path.stat().st_mode) & 0o077, f"请先执行 chmod 600 {path}")
         try:
             token = path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
@@ -133,8 +243,9 @@ def resolve_token(standard):
     return token
 
 
-def client(standard, timeout):
-    token = resolve_token(standard)
+def client(standard, timeout, *, token=None):
+    if token is None:
+        token = resolve_token(standard)
     paths = STANDARD if standard else PRO
     host = "www.autodl.com" if standard else "api.autodl.com"
     headers = {"Authorization": token, "Content-Type": "application/json",
@@ -201,7 +312,7 @@ def pages(post, op, query, limit=100):
 
 
 def check_duplicates(post, standard):
-    query = dict(status=[], charge_type=[], sub_name="", unbind_sub_user=False) if standard else {}
+    query = STANDARD_QUERY if standard else {}
     for row in pages(post, "instances", query):
         require(row.get("status") == "shutdown", "已有运行中、待处理或状态未知的实例，停止创建。")
 
@@ -399,14 +510,23 @@ def budget(value):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(allow_abbrev=False, description="AutoDL 多区 GPU 查询和轮询，默认离线预览。")
+    p = argparse.ArgumentParser(allow_abbrev=False, description="AutoDL GPU Watch · 默认使用普通实例，省略 standard 即可。直接运行仅离线预览。",
+                                epilog="首次配置用 login，查普通实例参数用 standard --help，查报价用 --check。")
     subs = p.add_subparsers(dest="command", required=True)
     subs.add_parser("regions", help="列出普通实例区域组、Pro 数据中心别名")
-    ls = subs.add_parser("list", help="联网查看 Pro 实例、私有镜像和余额")
-    ls.add_argument("--timeout", type=float, default=20)
+    setup = subs.add_parser("login", allow_abbrev=False, help="普通实例首次配置向导（只读验证）")
+    setup.add_argument("--no-browser", action="store_true", help="不打开浏览器")
+    ls = subs.add_parser("list", allow_abbrev=False, help="查看普通实例")
+    images_cmd = subs.add_parser("images", allow_abbrev=False, help="查询普通实例基础镜像 ID")
+    images_cmd.add_argument("--filter", default="", help="按名称过滤，例如 PyTorch")
+    pro_ls = subs.add_parser("pro-list", allow_abbrev=False, help="查看 Pro 实例、私有镜像和余额")
+    for cmd in (ls, images_cmd, setup, pro_ls):
+        cmd.add_argument("--timeout", type=float, default=20)
     s = subs.add_parser("standard", allow_abbrev=False, help="普通实例，按区域和报价筛选")
     c = subs.add_parser("create", allow_abbrev=False, help="创建 Pro 实例")
     on = subs.add_parser("power-on", allow_abbrev=False, help="启动已有 Pro 实例")
+    for cmd in (ls, images_cmd, s):
+        cmd.add_argument("--prompt", action="store_true", help="本次运行隐藏输入网页 Authorization，不保存")
     for cmd in (s, c, on):
         cmd.add_argument("--config", help="本地 JSON 文件，命令行优先")
         modes = cmd.add_mutually_exclusive_group()
@@ -486,13 +606,28 @@ def with_config(argv):
 
 def main(argv=None):
     try:
-        a = build_parser().parse_args(with_config(sys.argv[1:] if argv is None else argv))
+        argv = list(sys.argv[1:] if argv is None else argv)
+        if not argv or (argv[0].startswith("-") and argv[0] not in ("--help", "-h")):
+            argv.insert(0, "standard")
+        a = build_parser().parse_args(with_config(argv))
         if a.command == "regions":
             emit({"standard": REGION_CLUSTERS, "pro": PRO_DC})
             return 0
         require(0 < a.timeout <= 300, "请求超时应在 0 到 300 秒之间。")
-        if a.command == "list":
+        if a.command == "login":
+            return login(a)
+        if a.command == "pro-list":
             emit(pro_list(client(False, a.timeout)))
+            return 0
+
+        def connect(standard):
+            if standard and a.prompt:
+                return client(True, a.timeout, token=prompt_auth())
+            return client(standard, a.timeout)
+
+        if a.command in ("list", "images"):
+            post = connect(True)
+            emit(standard_list(post) if a.command == "list" else base_images(post, a.filter))
             return 0
         require(math.isfinite(a.interval) and a.interval >= 5 and 0 <= a.jitter <= 300 and
                 0 < a.max_minutes <= 10080 and a.max_attempts >= 0, "轮询参数无效，间隔至少 5 秒。")
@@ -509,29 +644,33 @@ def main(argv=None):
                     identifier(image)
             query = machine_query(a)
             if a.check:
-                choice = choose_machine(client(True, a.timeout), a)
+                choice = choose_machine(connect(True), a)
                 emit({"read_only": True, "candidate": choice})
                 return 0 if choice else 2
             if not a.execute:
-                emit({"dry_run": True, "regions": query["region_sign_list"], "gpu": query["gpu_type_name"],
+                emit({"mode": "standard", "dry_run": True, "regions": query["region_sign_list"], "gpu": query["gpu_type_name"],
                       "gpu_amount": a.gpu_amount, "min_vram_gib": a.min_vram, "extra_gib": a.extra_gib,
                       "max_hourly_cny": str(a.max_hourly_cny) if a.max_hourly_cny is not None else None,
                       "max_disk_cny": str(a.max_disk_cny), "auto_shutdown_hours": a.auto_shutdown_hours,
                       "image": a.base_image or a.private_image})
                 return 0
             require(a.base_image or a.private_image, "执行前请指定 --base-image 或 --private-image。")
+            require((a.base_image or a.private_image) != "YOUR_IMAGE_ID", "请先用 images 查询并填写真实镜像 ID。")
             require(a.max_hourly_cny and a.max_hourly_cny > 0, "执行前请设置 --max-hourly-cny。")
             require(not a.extra_gib or a.max_disk_cny > 0, "扩容需设置 --max-disk-cny。")
         else:
             if a.command == "create":
                 require(0 <= a.expand_disk_gb <= 500 and a.cuda_from > 0, "Pro 扩容或 CUDA 参数无效。")
             body = pro_body(a)
+            if a.execute:
+                require(body.get("image_uuid") != "YOUR_IMAGE_ID" and body.get("instance_uuid") != "pro-example",
+                        "请先替换示例中的镜像或实例 ID。")
             if not a.execute:
                 if "start_command" in body:
                     body["start_command"] = "[hidden]"
                 emit({"dry_run": True, "endpoint": PRO[a.command], "body": body})
                 return 0
-        return poll_acquire(client(standard, a.timeout), a)
+        return poll_acquire(connect(standard), a)
     except Stop as exc:
         print(f"停止：{exc}", file=sys.stderr)
         return 1
