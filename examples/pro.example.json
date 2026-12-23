@@ -1,0 +1,11 @@
+{
+  "dc": ["beijingDC2", "westDC3"],
+  "gpu_spec": "5090-p",
+  "gpu_amount": 1,
+  "image_uuid": "base-image-l2t43iu6uk",
+  "cuda_from": 128,
+  "expand_disk_gb": 0,
+  "name": "gpu-watch",
+  "interval": 15,
+  "max_minutes": 30
+}

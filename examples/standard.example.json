@@ -1,0 +1,15 @@
+{
+  "regions": ["bj-B", "west", "cq-A", "nm-B", "beijing", "foshan-A"],
+  "gpu": ["RTX 5090", "RTX 4090"],
+  "gpu_amount": 1,
+  "min_vram": 24,
+  "max_hourly_cny": "3.50",
+  "extra_gib": 0,
+  "max_disk_cny": "0.00",
+  "auto_shutdown_hours": 2,
+  "pages": 2,
+  "interval": 20,
+  "jitter": 3,
+  "max_attempts": 60,
+  "max_minutes": 30
+}
